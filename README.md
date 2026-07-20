@@ -70,7 +70,7 @@
 
 - **主发布 (build.yml)**：H5000M 正式版本构建，自动发布为 latest Release
 - **测试构建 (build-pre.yml)**：MT798x 测试版本构建，发布为 pre-release
-- **AX6S AP 构建 (build-ax6s.yml)**：Redmi Router AX6S / Xiaomi Router AX3200，使用 MTK 闭源无线驱动和 TurboACC，手动构建并独立发布
+- **AX6S AP 构建 (build-ax6s.yml)**：Redmi Router AX6S / Xiaomi Router AX3200，使用 Kwrt 25.12、开源 MT76 无线驱动和 TurboACC，保留官方 UBI-loader/FIT 分区布局，手动构建并独立发布
 
 ### 📝 编译说明
 

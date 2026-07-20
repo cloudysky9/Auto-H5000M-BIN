@@ -1,4 +1,4 @@
-name: Build ImmortalWrt Redmi AX6S AP
+name: Build Kwrt Redmi AX6S AP
 
 on:
   workflow_dispatch:
@@ -17,9 +17,13 @@ permissions:
   contents: write
 
 env:
-  REPO_URL: https://github.com/padavanonly/immortalwrt-mt798x-24.10.git
-  REPO_BRANCH: mt798x-mt799x-6.6-mtwifi
-  SOURCE_DIR: immortalwrt
+  KWRT_REPO_URL: https://github.com/kiddin9/Kwrt.git
+  KWRT_REF: 4a6dbb7f812440a6cee41ad22a25222659e8a32b
+  OP_PACKAGES_REF: 4dbfea7b926ba35753bf796b042c1e916305c63f
+  KWRT_DIR: kwrt
+  OPENWRT_REPO_URL: https://github.com/openwrt/openwrt.git
+  OPENWRT_REF: 42194f91881f6735b4848a741b88b66793857d48
+  SOURCE_DIR: openwrt
   TARGET_DIR: bin/targets/mediatek/mt7622
   DEVICE_PROFILE: xiaomi_redmi-router-ax6s
   TZ: Asia/Shanghai
@@ -45,18 +49,31 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y jq
-          curl -fsSL https://build-scripts.immortalwrt.org/init_build_environment.sh | sudo bash
+          sudo apt-get install -y \
+            aria2 bison build-essential ccache clang device-tree-compiler dwarves file \
+            flex g++ g++-multilib gawk gcc-multilib gettext git jq libelf-dev \
+            libfuse-dev libgmp-dev libmpc-dev libncurses-dev libssl-dev llvm \
+            python3-dev python3-pyelftools python3-setuptools qemu-utils rename \
+            rsync swig unzip wget zlib1g-dev
           echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
           export CCACHE_DIR="$HOME/.ccache"
           ccache --set-config=max_size=2G
           ccache --version
 
-      - name: Clone ImmortalWrt source
+      - name: Clone Kwrt configuration and OpenWrt source
         run: |
-          git clone --depth=1 --branch "$REPO_BRANCH" --single-branch "$REPO_URL" "$SOURCE_DIR"
-          cd "$SOURCE_DIR"
-          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git init "$KWRT_DIR"
+          git -C "$KWRT_DIR" remote add origin "$KWRT_REPO_URL"
+          git -C "$KWRT_DIR" fetch --depth=1 origin "$KWRT_REF"
+          git -C "$KWRT_DIR" checkout --detach FETCH_HEAD
+
+          git init "$SOURCE_DIR"
+          git -C "$SOURCE_DIR" remote add origin "$OPENWRT_REPO_URL"
+          git -C "$SOURCE_DIR" fetch --depth=1 origin "$OPENWRT_REF"
+          git -C "$SOURCE_DIR" checkout --detach FETCH_HEAD
+
+          echo "KWRT_COMMIT=$(git -C "$KWRT_DIR" rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "SOURCE_COMMIT=$(git -C "$SOURCE_DIR" rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Restore download and compiler caches
         uses: actions/cache@v4
@@ -64,35 +81,99 @@ jobs:
           path: |
             ${{ env.SOURCE_DIR }}/dl
             ~/.ccache
-          key: ${{ runner.os }}-ax6s-${{ env.REPO_BRANCH }}-${{ hashFiles('ax6s.extra.config', '.github/workflows/build-ax6s.yml') }}-${{ github.run_id }}
+          key: ${{ runner.os }}-kwrt-ax6s-${{ env.KWRT_REF }}-${{ env.OPENWRT_REF }}-${{ env.OP_PACKAGES_REF }}-${{ hashFiles('ax6s.extra.config', '.github/workflows/build-ax6s.yml') }}-${{ github.run_id }}
           restore-keys: |
-            ${{ runner.os }}-ax6s-${{ env.REPO_BRANCH }}-${{ hashFiles('ax6s.extra.config', '.github/workflows/build-ax6s.yml') }}-
-            ${{ runner.os }}-ax6s-${{ env.REPO_BRANCH }}-
+            ${{ runner.os }}-kwrt-ax6s-${{ env.KWRT_REF }}-${{ env.OPENWRT_REF }}-${{ env.OP_PACKAGES_REF }}-${{ hashFiles('ax6s.extra.config', '.github/workflows/build-ax6s.yml') }}-
+            ${{ runner.os }}-kwrt-ax6s-
 
-      - name: Update and install feeds
+      - name: Apply Kwrt customization
         run: |
+          cp -a "$KWRT_DIR/devices" "$SOURCE_DIR/"
           cd "$SOURCE_DIR"
-          rm -rf tmp/.config* tmp/.packageinfo tmp/.targetinfo tmp/info tmp/.feeds* 2>/dev/null || true
-          ./scripts/feeds update -a -j "$(nproc)" || ./scripts/feeds update -a
-          ./scripts/feeds install -a -f -j "$(nproc)" || ./scripts/feeds install -a -f
 
-      - name: Select proprietary AX6S wireless stack
-        run: |
-          cd "$SOURCE_DIR"
-          TARGET_MK=target/linux/mediatek/mt7622/target.mk
-          IMAGE_MK=target/linux/mediatek/image/mt7622.mk
+          # Keep BBR out of this AP build even though Kwrt enables it globally.
+          sed -i 's/ kmod-tcp-bbr / /g' devices/common/diy.sh
+          sed -i "s#op-packages.git;main#op-packages.git^$OP_PACKAGES_REF#" \
+            devices/common/diy.sh
+          # The package-feed status wait is unrelated to reproducible firmware
+          # contents and can otherwise block indefinitely on another repository.
+          sed -i '/^status=/,/^done$/d' devices/common/diy.sh
 
-          if ! grep -q 'kmod-mt7622-firmware' "$TARGET_MK"; then
-            echo "Expected MT7622 default package line was not found"
+          function git_clone_path() {
+            trap 'rm -rf "$tmpdir"' EXIT
+            branch="$1"
+            rurl="$2"
+            move_mode="$3"
+            if [ "$move_mode" != "mv" ]; then
+              shift 2
+            else
+              shift 3
+            fi
+            rootdir="$PWD"
+            tmpdir="$(mktemp -d)" || exit 1
+            if [ "${#branch}" -lt 10 ]; then
+              git clone -b "$branch" --depth 1 --filter=blob:none --sparse "$rurl" "$tmpdir"
+              cd "$tmpdir"
+            else
+              git clone --filter=blob:none --sparse "$rurl" "$tmpdir"
+              cd "$tmpdir"
+              git checkout "$branch"
+            fi
+            git sparse-checkout init --cone
+            git sparse-checkout set "$@"
+            if [ "$move_mode" != "mv" ]; then
+              cp -rn ./* "$rootdir/"
+            else
+              mv -n "$@"/* "$rootdir/$@/"
+            fi
+            cd "$rootdir"
+          }
+          export -f git_clone_path
+
+          bash devices/common/diy.sh
+          if [ -f devices/mediatek_mt7622/diy.sh ]; then
+            bash devices/mediatek_mt7622/diy.sh
+          fi
+          for overlay in devices/common/diy devices/mediatek_mt7622/diy; do
+            [ ! -d "$overlay" ] || cp -Rf "$overlay/." ./
+          done
+
+          # Apply Kwrt's common patches, but retain the official AX6S
+          # UBI-loader/FIT layout instead of the unverified legacy layout patch.
+          PATCH_DIR=devices/kwrt-common-patches
+          rm -rf "$PATCH_DIR"
+          mkdir -p "$PATCH_DIR"
+          cp -a devices/common/patches/. "$PATCH_DIR/"
+
+          while IFS= read -r -d '' patch_file; do
+            patch -d ./ -R --no-backup-if-mismatch -p1 -F 1 -i "$patch_file"
+          done < <(find "$PATCH_DIR" -maxdepth 1 -type f -name '*.revert.patch' -print0 | sort -z)
+
+          while IFS= read -r -d '' patch_file; do
+            patch -d ./ --no-backup-if-mismatch -p1 -F 1 -i "$patch_file"
+          done < <(find "$PATCH_DIR" -maxdepth 1 -type f -name '*.patch' \
+            ! -name '*.revert.patch' ! -name '*.bin.patch' -print0 | sort -z)
+
+          AX6S_IMAGE_MK=target/linux/mediatek/image/mt7622.mk
+          AX6S_RECIPE="$(sed -n '/define Device\/xiaomi_redmi-router-ax6s/,/endef/p' "$AX6S_IMAGE_MK")"
+          printf '%s\n' "$AX6S_RECIPE" | grep -q 'IMAGE/sysupgrade.itb'
+          printf '%s\n' "$AX6S_RECIPE" | grep -q 'ARTIFACT/ubi-loader.itb'
+          grep -q 'Kwrt' include/version.mk
+          grep -q "op-packages.git^$OP_PACKAGES_REF" feeds.conf.default
+          if grep -q 'kmod-tcp-bbr' include/target.mk; then
+            echo "Kwrt BBR default was not removed"
             exit 1
           fi
-          sed -i 's/ kmod-mt7622-firmware//' "$TARGET_MK"
 
-          sed -i '/define Device\/xiaomi_redmi-router-ax6s/,/endef/ s/DEVICE_PACKAGES := kmod-mt7915-firmware/DEVICE_PACKAGES := kmod-mt_wifi7 kmod-mt_hwifi/' "$IMAGE_MK"
-          if ! sed -n '/define Device\/xiaomi_redmi-router-ax6s/,/endef/p' "$IMAGE_MK" | grep -q 'DEVICE_PACKAGES := kmod-mt_wifi7 kmod-mt_hwifi'; then
-            echo "Failed to select the proprietary AX6S wireless packages"
+          OPENWRT_VERSION="$(grep -oE '[0-9]+\.[0-9]+-SNAPSHOT' include/version.mk | head -n 1)"
+          KERNEL_SERIES="$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/mediatek/Makefile | head -n 1)"
+          KERNEL_SUFFIX="$(sed -n "s/^LINUX_VERSION-${KERNEL_SERIES} = //p" "target/linux/generic/kernel-${KERNEL_SERIES}")"
+          if [ -z "$OPENWRT_VERSION" ] || [ -z "$KERNEL_SERIES" ] || [ -z "$KERNEL_SUFFIX" ]; then
+            echo "Failed to resolve the OpenWrt or kernel version"
             exit 1
           fi
+          echo "OPENWRT_VERSION=$OPENWRT_VERSION" >> "$GITHUB_ENV"
+          echo "KERNEL_VERSION=${KERNEL_SERIES}${KERNEL_SUFFIX}" >> "$GITHUB_ENV"
 
       - name: Set default LAN address
         env:
@@ -104,8 +185,9 @@ jobs:
           fi
 
           cd "$SOURCE_DIR"
-          sed -i -E "s/192\.168\.[0-9]+\.1/$LAN_IP/g" package/base-files/files/bin/config_generate
-          if ! grep -q "$LAN_IP" package/base-files/files/bin/config_generate; then
+          sed -i -E "s/(192\.168\.1|10\.0\.0)\.1/$LAN_IP/g" \
+            package/base-files/files/bin/config_generate
+          if ! grep -Fq "$LAN_IP" package/base-files/files/bin/config_generate; then
             echo "The requested LAN IPv4 address was not applied"
             exit 1
           fi
@@ -113,36 +195,37 @@ jobs:
       - name: Configure AX6S image
         run: |
           cd "$SOURCE_DIR"
-          cp "$GITHUB_WORKSPACE/ax6s.extra.config" .config
-
+          cp devices/common/.config .config
+          cat devices/mediatek_mt7622/.config >> .config
+          cat "$GITHUB_WORKSPACE/ax6s.extra.config" >> .config
           make defconfig
 
           grep -qx 'CONFIG_TARGET_mediatek=y' .config
           grep -qx 'CONFIG_TARGET_mediatek_mt7622=y' .config
           grep -qx 'CONFIG_TARGET_DEVICE_mediatek_mt7622_DEVICE_xiaomi_redmi-router-ax6s=y' .config
 
-          for package in luci luci-ssl-openssl luci-app-mtwifi-cfg mtwifi-cfg \
-            luci-app-turboacc-mtk kmod-mt_wifi_cmn kmod-mt_wifi7 kmod-mt_hwifi \
-            kmod-mt7915_ kmod-mtk_pci kmod-connac_if; do
+          for package in luci-base luci-nginx luci-app-turboacc \
+            kmod-mt7622-firmware kmod-mt7915-firmware kmod-mt7615e \
+            kmod-mt7915e wpad-basic-mbedtls; do
             if ! grep -qx "CONFIG_PACKAGE_${package}=y" .config; then
               echo "Required package was not selected: $package"
               exit 1
             fi
           done
 
-          for option in CONFIG_MTK_WIFI7_FIRST_IF_MT7915 CONFIG_MTK_WIFI7_SECOND_IF_NONE \
-            CONFIG_MTK_WIFI7_THIRD_IF_NONE CONFIG_MTK_WIFI7_MODE_AP CONFIG_MTK_HWIFI_MT7915; do
-            if ! grep -qx "${option}=y" .config && ! grep -qx "${option}=m" .config; then
-              echo "Required proprietary wireless option was not selected: $option"
+          grep -qx 'CONFIG_PACKAGE_TURBOACC_INCLUDE_FLOW_OFFLOADING=y' .config
+
+          if grep -Eq '^CONFIG_PACKAGE_kmod-tcp-bbr=[ym]$' .config; then
+            echo "BBR must remain disabled in the AX6S AP image"
+            exit 1
+          fi
+
+          for package in kmod-mt_wifi7 kmod-mt_hwifi mtwifi-cfg; do
+            if grep -Eq "^CONFIG_PACKAGE_${package}=[ym]$" .config; then
+              echo "Unexpected proprietary wireless package was selected: $package"
               exit 1
             fi
           done
-
-          if grep -qx 'CONFIG_PACKAGE_kmod-mt7915-firmware=y' .config || \
-             grep -qx 'CONFIG_PACKAGE_kmod-mt7622-firmware=y' .config; then
-            echo "The mainline MT76 wireless stack must not be enabled for this AP image"
-            exit 1
-          fi
 
           mkdir -p "$GITHUB_WORKSPACE/config"
           cp .config "$GITHUB_WORKSPACE/config/ax6s.config"
@@ -150,7 +233,7 @@ jobs:
       - name: Upload resolved build configuration
         uses: actions/upload-artifact@v4
         with:
-          name: build-config-ax6s-${{ github.run_number }}
+          name: build-config-kwrt-ax6s-${{ github.run_number }}
           path: config/ax6s.config
           retention-days: 14
 
@@ -188,9 +271,26 @@ jobs:
 
           find "$TARGET_PATH" -maxdepth 1 -type f -name "*${DEVICE_PROFILE}*" -exec cp {} artifacts/ \;
           find "$TARGET_PATH" -maxdepth 1 -type f -name '*.manifest' -exec cp {} artifacts/ \;
-          for metadata in sha256sums profiles.json; do
-            [ ! -f "$TARGET_PATH/$metadata" ] || cp "$TARGET_PATH/$metadata" artifacts/
-          done
+
+          if [ -f "$TARGET_PATH/profiles.json" ]; then
+            cp "$TARGET_PATH/profiles.json" artifacts/profiles.json
+          elif [ -f "$TARGET_PATH/profiles.json.b" ]; then
+            cp "$TARGET_PATH/profiles.json.b" artifacts/profiles.json
+          else
+            echo "Target profiles.json metadata was not produced"
+            exit 1
+          fi
+
+          if ! jq -e --arg profile "$DEVICE_PROFILE" '
+            .profiles[$profile] as $device |
+            ($device != null) and
+            ([ $device.images[].type ] | index("factory.bin") != null) and
+            ([ $device.images[].type ] | index("sysupgrade") != null) and
+            ([ $device.images[].type ] | index("ubi-loader.itb") != null)
+          ' artifacts/profiles.json >/dev/null; then
+            echo "AX6S profile metadata does not describe the official flash layout"
+            exit 1
+          fi
 
           if ! find artifacts -maxdepth 1 -type f -name "*${DEVICE_PROFILE}*squashfs-sysupgrade.itb" | grep -q .; then
             echo "AX6S sysupgrade image was not produced"
@@ -205,37 +305,74 @@ jobs:
             exit 1
           fi
 
+          PROFILE_OPENWRT_VERSION="$(jq -r '.version_number // empty' artifacts/profiles.json)"
+          PROFILE_KERNEL_VERSION="$(jq -r '.linux_kernel.version // empty' artifacts/profiles.json)"
+          if [ "$PROFILE_OPENWRT_VERSION" != "$OPENWRT_VERSION" ] || \
+             [ "$PROFILE_KERNEL_VERSION" != "$KERNEL_VERSION" ]; then
+            echo "Firmware metadata version does not match the selected source"
+            echo "OpenWrt: expected $OPENWRT_VERSION, got $PROFILE_OPENWRT_VERSION"
+            echo "Kernel: expected $KERNEL_VERSION, got $PROFILE_KERNEL_VERSION"
+            exit 1
+          fi
+
+          for image_type in factory.bin sysupgrade ubi-loader.itb; do
+            image_name="$(jq -r --arg profile "$DEVICE_PROFILE" --arg type "$image_type" \
+              'first(.profiles[$profile].images[] | select(.type == $type) | .name) // empty' \
+              artifacts/profiles.json)"
+            if [ -z "$image_name" ] || [ ! -f "artifacts/$image_name" ]; then
+              echo "Profile metadata references a missing $image_type image: $image_name"
+              exit 1
+            fi
+          done
+
           cat > artifacts/MANIFEST.txt << EOF
-          ImmortalWrt Redmi Router AX6S AP build
+          Kwrt Redmi Router AX6S AP build
           Build time: $(date '+%Y-%m-%d %H:%M:%S %Z')
           Run ID: ${{ github.run_id }}
-          Source commit: $SOURCE_COMMIT
+          Kwrt commit: $KWRT_COMMIT
+          Kwrt packages commit: $OP_PACKAGES_REF
+          OpenWrt commit: $SOURCE_COMMIT
+          OpenWrt version: $OPENWRT_VERSION
+          Kernel version: $KERNEL_VERSION
           Target: mediatek/mt7622
           Profile: $DEVICE_PROFILE
           Default LAN IP: $LAN_IP
+          Flash layout: official OpenWrt UBI-loader/FIT
           EOF
 
           cat > artifacts/release_body.md << EOF
-          ImmortalWrt AP firmware for Xiaomi Redmi Router AX6S / Router AX3200.
+          Kwrt-based AP firmware for Xiaomi Redmi Router AX6S / Router AX3200.
 
           - Target: \`mediatek/mt7622\`
           - Profile: \`$DEVICE_PROFILE\`
           - Default LAN IP: \`$LAN_IP\`
-          - Source commit: \`$SOURCE_COMMIT\`
-          - Wireless stack: MediaTek proprietary MT7915 driver
-          - Acceleration: MTK TurboACC
+          - Kwrt commit: \`$KWRT_COMMIT\`
+          - Kwrt packages commit: \`$OP_PACKAGES_REF\`
+          - OpenWrt commit: \`$SOURCE_COMMIT\`
+          - OpenWrt version: \`$OPENWRT_VERSION\`
+          - Kernel version: \`$KERNEL_VERSION\`
+          - Wireless stack: open-source MT76 for MT7622 and MT7915
+          - Acceleration UI: Kwrt TurboACC with flow offload; BBR disabled
+          - Flash layout: official OpenWrt UBI-loader/FIT
 
-          Use the \`factory.bin\` image only for an initial installation or a required flash-layout migration. Use \`squashfs-sysupgrade.itb\` for subsequent upgrades. The \`ubi-loader.itb\` image is for the bootloader migration procedure, not a normal sysupgrade. Back up the router before flashing and follow the installation procedure for the current bootloader and flash layout.
+          Kwrt's unverified legacy AX6S partition patch is deliberately not applied. Use \`factory.bin\` only for an initial installation or a required flash-layout migration. Use \`squashfs-sysupgrade.itb\` for upgrades on the official UBI-loader/FIT layout. The \`ubi-loader.itb\` image is for the documented bootloader migration procedure, not a normal sysupgrade. Back up the router and confirm its current flash layout before flashing.
           EOF
 
-          tar -czf artifacts-ax6s.tar.gz -C artifacts .
+          (
+            cd artifacts
+            find . -maxdepth 1 -type f ! -name sha256sums ! -name release_body.md \
+              -printf '%f\0' | sort -z | xargs -0 sha256sum > sha256sums
+            sha256sum -c sha256sums
+          )
+
+          tar -czf artifacts-kwrt-ax6s.tar.gz -C artifacts .
           ls -lh artifacts
 
       - name: Upload AX6S build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: artifacts-ax6s-${{ github.run_number }}
-          path: artifacts-ax6s.tar.gz
+          name: artifacts-kwrt-ax6s-${{ github.run_number }}
+          path: artifacts-kwrt-ax6s.tar.gz
           retention-days: 30
 
   release:
@@ -246,30 +383,31 @@ jobs:
       - name: Download AX6S build artifact
         uses: actions/download-artifact@v4
         with:
-          name: artifacts-ax6s-${{ github.run_number }}
+          name: artifacts-kwrt-ax6s-${{ github.run_number }}
 
       - name: Download resolved build configuration
         uses: actions/download-artifact@v4
         with:
-          name: build-config-ax6s-${{ github.run_number }}
+          name: build-config-kwrt-ax6s-${{ github.run_number }}
           path: config
 
       - name: Extract release files
         run: |
           mkdir -p artifacts
-          tar -xzf artifacts-ax6s.tar.gz -C artifacts
+          tar -xzf artifacts-kwrt-ax6s.tar.gz -C artifacts
           ls -lh artifacts config
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ax6s-${{ github.run_number }}
-          name: ImmortalWrt Redmi AX6S AP
+          tag_name: kwrt-ax6s-${{ github.run_number }}
+          name: Kwrt Redmi AX6S AP
           make_latest: false
           body_path: artifacts/release_body.md
           files: |
             artifacts/*.bin
             artifacts/*.itb
+            artifacts/*.tar.gz
             artifacts/*.manifest
             artifacts/sha256sums
             artifacts/profiles.json
