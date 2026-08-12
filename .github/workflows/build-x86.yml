@@ -28,8 +28,13 @@ on:
         required: false
         default: true
         type: boolean
-      enable_modemmanager:
-        description: '启用 ModemManager/5G 协议包'
+      enable_qmodem_next:
+        description: '启用 QModem Next'
+        required: false
+        default: false
+        type: boolean
+      enable_mtk_t7xx:
+        description: '启用 MediaTek T7xx PCIe 5G 驱动（FM350-GL）'
         required: false
         default: false
         type: boolean
@@ -151,7 +156,8 @@ jobs:
           ENABLE_LUCKY=$(normalize_bool "${{ inputs.enable_lucky }}")
           ENABLE_EASYTIER=$(normalize_bool "${{ inputs.enable_easytier }}")
           ENABLE_AT_WEBSERVER=$(normalize_bool "${{ inputs.enable_at_webserver }}")
-          ENABLE_MODEMMANAGER=$(normalize_bool "${{ inputs.enable_modemmanager }}")
+          ENABLE_QMODEM_NEXT=$(normalize_bool "${{ inputs.enable_qmodem_next }}")
+          ENABLE_MTK_T7XX=$(normalize_bool "${{ inputs.enable_mtk_t7xx }}")
           ENABLE_NETSPEEDTEST=$(normalize_bool "${{ inputs.enable_netspeedtest }}")
           ENABLE_UPNP=$(normalize_bool "${{ inputs.enable_upnp }}")
           ENABLE_DOCKERMAN=$(normalize_bool "${{ inputs.enable_dockerman }}")
@@ -170,7 +176,8 @@ jobs:
             --argjson enable_lucky "$ENABLE_LUCKY" \
             --argjson enable_easytier "$ENABLE_EASYTIER" \
             --argjson enable_at_webserver "$ENABLE_AT_WEBSERVER" \
-            --argjson enable_modemmanager "$ENABLE_MODEMMANAGER" \
+            --argjson enable_qmodem_next "$ENABLE_QMODEM_NEXT" \
+            --argjson enable_mtk_t7xx "$ENABLE_MTK_T7XX" \
             --argjson enable_netspeedtest "$ENABLE_NETSPEEDTEST" \
             --argjson enable_upnp "$ENABLE_UPNP" \
             --argjson enable_dockerman "$ENABLE_DOCKERMAN" \
@@ -183,7 +190,8 @@ jobs:
               enable_lucky: $enable_lucky,
               enable_easytier: $enable_easytier,
               enable_at_webserver: $enable_at_webserver,
-              enable_modemmanager: $enable_modemmanager,
+              enable_qmodem_next: $enable_qmodem_next,
+              enable_mtk_t7xx: $enable_mtk_t7xx,
               enable_netspeedtest: $enable_netspeedtest,
               enable_upnp: $enable_upnp,
               enable_dockerman: $enable_dockerman,
@@ -207,6 +215,10 @@ jobs:
           src-git routing https://github.com/openwrt/routing.git;$REPO_BRANCH
           src-git telephony https://github.com/openwrt/telephony.git;$REPO_BRANCH
           EOF
+
+          if [ "$(jq -r '.enable_qmodem_next // false' "$GITHUB_WORKSPACE/config/plugins.json")" = "true" ]; then
+            echo 'src-git qmodem https://github.com/FUjr/QModem.git;main' >> feeds.conf.default
+          fi
 
           echo "📋 feeds.conf.default:"
           cat feeds.conf.default
@@ -420,26 +432,12 @@ jobs:
             echo "CONFIG_PACKAGE_luci-i18n-at-webserver-zh-cn=y" >> .config
           fi
 
-          if is_enabled enable_modemmanager; then
-            echo "CONFIG_PACKAGE_luci-proto-mbim=y" >> .config
-            echo "CONFIG_PACKAGE_umbim=y" >> .config
-            echo "CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y" >> .config
-            echo "CONFIG_PACKAGE_luci-proto-qmi=y" >> .config
-            echo "CONFIG_PACKAGE_uqmi=y" >> .config
-            echo "CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y" >> .config
-            echo "CONFIG_PACKAGE_luci-proto-ncm=y" >> .config
-            echo "CONFIG_PACKAGE_comgt-ncm=y" >> .config
-            echo "CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y" >> .config
-            echo "CONFIG_PACKAGE_kmod-usb-net-huawei-cdc-ncm=y" >> .config
-            echo "CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y" >> .config
-            echo "CONFIG_PACKAGE_kmod-usb-net-rndis=y" >> .config
-            echo "CONFIG_PACKAGE_usb-modeswitch=y" >> .config
-            echo "CONFIG_PACKAGE_kmod-usb-acm=y" >> .config
-            echo "CONFIG_PACKAGE_kmod-usb-serial=y" >> .config
-            echo "CONFIG_PACKAGE_kmod-usb-serial-option=y" >> .config
-            echo "CONFIG_PACKAGE_kmod-usb-serial-wwan=y" >> .config
-            echo "CONFIG_PACKAGE_luci-proto-modemmanager=y" >> .config
-            echo "CONFIG_PACKAGE_modemmanager=y" >> .config
+          if is_enabled enable_qmodem_next; then
+            echo "CONFIG_PACKAGE_luci-app-qmodem-next=y" >> .config
+          fi
+
+          if is_enabled enable_mtk_t7xx; then
+            echo "CONFIG_PACKAGE_kmod-mtk-t7xx=y" >> .config
           fi
 
           if is_enabled enable_netspeedtest; then
@@ -519,6 +517,17 @@ jobs:
           is_enabled enable_daed || disable_package "luci-app-daed"
           is_enabled enable_openclash || disable_package "luci-app-openclash"
 
+          for pkg in luci-proto-mbim umbim kmod-usb-net-cdc-mbim \
+            luci-proto-qmi uqmi kmod-usb-net-qmi-wwan \
+            luci-proto-ncm comgt-ncm kmod-usb-net-cdc-ncm kmod-usb-net-huawei-cdc-ncm \
+            kmod-usb-net-cdc-ether kmod-usb-net-rndis usb-modeswitch \
+            kmod-usb-acm kmod-usb-serial kmod-usb-serial-option kmod-usb-serial-wwan \
+            luci-proto-modemmanager modemmanager; do
+            disable_package "$pkg"
+          done
+          is_enabled enable_qmodem_next || disable_package "luci-app-qmodem-next"
+          is_enabled enable_mtk_t7xx || disable_package "kmod-mtk-t7xx"
+
           make defconfig
 
           verify_enabled_pkg "Netdata" "luci-app-netdata" "enable_netdata"
@@ -530,6 +539,8 @@ jobs:
           verify_enabled_pkg "EtherWake" "luci-app-wol" "enable_etherwake"
           verify_enabled_pkg "Daed" "luci-app-daed" "enable_daed"
           verify_enabled_pkg "OpenClash" "luci-app-openclash" "enable_openclash"
+          verify_enabled_pkg "QModem Next" "luci-app-qmodem-next" "enable_qmodem_next"
+          verify_enabled_pkg "MediaTek T7xx" "kmod-mtk-t7xx" "enable_mtk_t7xx"
 
           for pkg in irqbalance ethtool smartmontools pciutils usbutils parted resize2fs losetup \
             luci-app-sqm sqm-scripts kmod-sched kmod-sched-cake; do
@@ -538,17 +549,6 @@ jobs:
 
           if is_enabled enable_bandix; then
             for pkg in zoneinfo-all conntrack iw curl luci-lib-jsonc jsonfilter jshn; do
-              verify_static_pkg "$pkg"
-            done
-          fi
-
-          if is_enabled enable_modemmanager; then
-            for pkg in luci-proto-mbim umbim kmod-usb-net-cdc-mbim \
-              luci-proto-qmi uqmi kmod-usb-net-qmi-wwan \
-              luci-proto-ncm comgt-ncm kmod-usb-net-cdc-ncm kmod-usb-net-huawei-cdc-ncm \
-              kmod-usb-net-cdc-ether kmod-usb-net-rndis usb-modeswitch \
-              kmod-usb-acm kmod-usb-serial kmod-usb-serial-option kmod-usb-serial-wwan \
-              luci-proto-modemmanager modemmanager; do
               verify_static_pkg "$pkg"
             done
           fi
@@ -648,7 +648,8 @@ jobs:
               else if (key=="lucky") name="Lucky";
               else if (key=="easytier") name="EasyTier";
               else if (key=="at_webserver") name="AT WebServer";
-              else if (key=="modemmanager") name="ModemManager";
+              else if (key=="qmodem_next") name="QModem Next";
+              else if (key=="mtk_t7xx") name="MediaTek T7xx PCIe 5G Driver";
               else if (key=="netspeedtest") name="NetSpeedTest";
               else if (key=="upnp") name="UPnP";
               else if (key=="dockerman") name="DockerMan";
