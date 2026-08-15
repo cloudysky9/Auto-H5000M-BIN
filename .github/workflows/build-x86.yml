@@ -34,7 +34,7 @@ on:
         default: false
         type: boolean
       enable_mtk_t7xx:
-        description: '启用 MediaTek T7xx PCIe 5G 驱动（FM350-GL）'
+        description: '启用 FM350-GL 协议工具包（T7xx、umbim、LuCI MBIM）'
         required: false
         default: false
         type: boolean
@@ -443,6 +443,7 @@ jobs:
           if is_enabled enable_mtk_t7xx; then
             echo "CONFIG_PACKAGE_kmod-mtk-t7xx=y" >> .config
             echo "CONFIG_PACKAGE_umbim=y" >> .config
+            echo "CONFIG_PACKAGE_luci-proto-mbim=y" >> .config
           fi
 
           if is_enabled enable_netspeedtest; then
@@ -522,7 +523,7 @@ jobs:
           is_enabled enable_daed || disable_package "luci-app-daed"
           is_enabled enable_openclash || disable_package "luci-app-openclash"
 
-          for pkg in luci-proto-mbim kmod-usb-net-cdc-mbim \
+          for pkg in kmod-usb-net-cdc-mbim \
             luci-proto-qmi uqmi kmod-usb-net-qmi-wwan \
             luci-proto-ncm comgt-ncm kmod-usb-net-cdc-ncm kmod-usb-net-huawei-cdc-ncm \
             kmod-usb-net-cdc-ether kmod-usb-net-rndis usb-modeswitch \
@@ -533,6 +534,7 @@ jobs:
           is_enabled enable_qmodem_next || disable_package "luci-app-qmodem-next"
           is_enabled enable_mtk_t7xx || disable_package "kmod-mtk-t7xx"
           is_enabled enable_mtk_t7xx || disable_package "umbim"
+          is_enabled enable_mtk_t7xx || disable_package "luci-proto-mbim"
 
           make defconfig
 
@@ -546,8 +548,9 @@ jobs:
           verify_enabled_pkg "Daed" "luci-app-daed" "enable_daed"
           verify_enabled_pkg "OpenClash" "luci-app-openclash" "enable_openclash"
           verify_enabled_pkg "QModem Next" "luci-app-qmodem-next" "enable_qmodem_next"
-          verify_enabled_pkg "MediaTek T7xx" "kmod-mtk-t7xx" "enable_mtk_t7xx"
-          verify_enabled_pkg "MediaTek T7xx MBIM userspace" "umbim" "enable_mtk_t7xx"
+          verify_enabled_pkg "FM350-GL T7xx driver" "kmod-mtk-t7xx" "enable_mtk_t7xx"
+          verify_enabled_pkg "FM350-GL MBIM userspace" "umbim" "enable_mtk_t7xx"
+          verify_enabled_pkg "FM350-GL MBIM LuCI protocol" "luci-proto-mbim" "enable_mtk_t7xx"
 
           for pkg in irqbalance ethtool smartmontools pciutils usbutils parted resize2fs losetup \
             luci-app-sqm sqm-scripts kmod-sched kmod-sched-cake kmod-tcp-bbr; do
@@ -656,7 +659,7 @@ jobs:
               else if (key=="easytier") name="EasyTier";
               else if (key=="at_webserver") name="AT WebServer";
               else if (key=="qmodem_next") name="QModem Next";
-              else if (key=="mtk_t7xx") name="MediaTek T7xx PCIe 5G Driver";
+              else if (key=="mtk_t7xx") name="FM350-GL Protocol Toolkit";
               else if (key=="netspeedtest") name="NetSpeedTest";
               else if (key=="upnp") name="UPnP";
               else if (key=="dockerman") name="DockerMan";
