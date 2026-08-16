@@ -134,9 +134,9 @@ jobs:
             ${{ env.SOURCE_DIR }}/dl
             ${{ env.SOURCE_DIR }}/staging_dir
             ~/.ccache
-          key: ${{ runner.os }}-build-x86-${{ env.REPO_BRANCH }}-${{ hashFiles('x86.extra.config', '.github/workflows/build-x86.yml') }}-${{ github.run_id }}
+          key: ${{ runner.os }}-build-x86-${{ env.REPO_BRANCH }}-${{ hashFiles('x86.extra.config', '.github/workflows/build-x86.yml', 'patches/linux-6.6/*.patch') }}-${{ github.run_id }}
           restore-keys: |
-            ${{ runner.os }}-build-x86-${{ env.REPO_BRANCH }}-${{ hashFiles('x86.extra.config', '.github/workflows/build-x86.yml') }}-
+            ${{ runner.os }}-build-x86-${{ env.REPO_BRANCH }}-${{ hashFiles('x86.extra.config', '.github/workflows/build-x86.yml', 'patches/linux-6.6/*.patch') }}-
             ${{ runner.os }}-build-x86-${{ env.REPO_BRANCH }}-
 
       - name: 生成插件配置
@@ -208,6 +208,31 @@ jobs:
           rm -rf "$SOURCE_DIR"
           git clone -b "$REPO_BRANCH" --single-branch --depth=1 "$REPO_URL" "$SOURCE_DIR"
           cd "$SOURCE_DIR"
+
+          KERNEL_PATCHVER=$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/x86/Makefile | head -n 1)
+          if [ "$KERNEL_PATCHVER" != "6.6" ]; then
+            echo "❌ x86 工作流预期 Linux 6.6，实际 KERNEL_PATCHVER=$KERNEL_PATCHVER"
+            exit 1
+          fi
+          KERNEL_RELEASE=$(sed -n 's/^LINUX_VERSION-6\.6 = //p' include/kernel-6.6 | head -n 1)
+          if [ "$KERNEL_RELEASE" != ".151" ]; then
+            echo "❌ x86 工作流预期 Linux 6.6.151，实际为 6.6$KERNEL_RELEASE"
+            exit 1
+          fi
+          echo "✅ 内核版本确认：Linux 6.6$KERNEL_RELEASE"
+
+          GENERIC_PENDING_DIR="target/linux/generic/pending-6.6"
+          GRO_BACKPORT="$GITHUB_WORKSPACE/patches/linux-6.6/681-net-gro-fix-double-aggregation-flush-marked-skbs.patch"
+          if [ ! -f "$GENERIC_PENDING_DIR/680-net-add-TCP-fraglist-GRO-support.patch" ]; then
+            echo "❌ 未找到 680 GRO fraglist 补丁，拒绝在未知补丁栈上应用 681 backport"
+            exit 1
+          fi
+          if ! grep -q '^--- a/net/core/gro.c$' "$GENERIC_PENDING_DIR/680-net-add-TCP-fraglist-GRO-support.patch"; then
+            echo "❌ 680 GRO 补丁未将 fraglist GRO 实现移到 net/core/gro.c"
+            exit 1
+          fi
+          install -m 0644 "$GRO_BACKPORT" "$GENERIC_PENDING_DIR/"
+          echo "✅ 已加入 6.6 UDP GRO flush backport（位于 680 之后）"
 
           cat > feeds.conf.default << EOF
           src-git packages https://github.com/immortalwrt/packages.git;$REPO_BRANCH
@@ -583,7 +608,39 @@ jobs:
           find dl -size -1024c -delete 2>/dev/null || true
           make download -j"$THREADS" V=s || { find dl -size -1024c -delete 2>/dev/null || true; make download -j1 V=s; }
 
-          echo "🔨 开始编译 x86 固件 (${THREADS} 线程)..."
+          echo "🔍 准备并校验 Linux 6.6 内核..."
+          make target/linux/prepare V=s
+
+          KERNEL_T7XX_DIR=$(find build_dir -type d -path '*/drivers/net/wwan/t7xx' -print -quit)
+          KERNEL_GRO_FILE=$(find build_dir -type f -path '*/net/core/gro.c' -print -quit)
+          if [ -z "$KERNEL_GRO_FILE" ]; then
+            echo "❌ 未找到准备后的 net/core/gro.c"
+            exit 1
+          fi
+          if ! awk '
+            /skb_gro_receive_list\(struct sk_buff \*p/ { in_fn=1; has_len=0; has_flush=0 }
+            in_fn && /p->len \+ skb->len >= 65536/ { has_len=1 }
+            in_fn && /NAPI_GRO_CB\(skb\)->flush/ { has_flush=1 }
+            in_fn && /^}/ { if (has_len && has_flush) found=1; in_fn=0 }
+            END { exit(found ? 0 : 1) }
+          ' "$KERNEL_GRO_FILE"; then
+            echo "❌ 681 UDP GRO backport 未进入实际内核源码"
+            exit 1
+          fi
+
+          if [ "$(jq -r '.enable_mtk_t7xx // false' "$GITHUB_WORKSPACE/config/plugins.json")" = "true" ]; then
+            if [ -z "$KERNEL_T7XX_DIR" ]; then
+              echo "❌ 已启用 FM350-GL，但准备后的内核树没有 drivers/net/wwan/t7xx"
+              exit 1
+            fi
+            echo "🔎 校验官方 T7xx NAPI/RX 修复..."
+            KERNEL_DIR="${KERNEL_T7XX_DIR%/drivers/net/wwan/t7xx}"
+            (cd "$KERNEL_DIR" && \
+              grep -Rns 'READ_ONCE(ccmni_ctlb->ccmni_inst' drivers/net/wwan/t7xx && \
+              grep -Rns 'nr_frags >= MAX_SKB_FRAGS' drivers/net/wwan/t7xx)
+          fi
+
+          echo "🔨 开始编译完整 Linux 内核和 x86 固件 (${THREADS} 线程)..."
           if make -j"$THREADS" IGNORE_ERRORS=n; then
             echo "✅ 编译成功"
           else
