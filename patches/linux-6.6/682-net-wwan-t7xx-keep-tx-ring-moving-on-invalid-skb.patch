@@ -1,0 +1,67 @@
+From: Auto-H5000M-BIN <noreply@local>
+Subject: [PATCH] net: wwan: t7xx: keep TX ring moving on invalid skb
+
+An invalid TX descriptor bookkeeping entry must not be retried forever.
+The existing error path runs before advancing the software release index,
+so the same descriptor is repeatedly DMA-unmapped and logged. That turns a
+single bad completion into a permanently stalled TX queue.
+
+Check the bookkeeping before touching its DMA mapping, rate-limit the error,
+and continue releasing the completed descriptor. Do not increase the free
+descriptor budget for an invalid completion, since it may be a duplicate
+hardware completion rather than a newly released buffer.
+
+---
+ drivers/net/wwan/t7xx/t7xx_hif_dpmaif_tx.c | 24 ++++++++++++++++--------
+ 1 file changed, 16 insertions(+), 8 deletions(-)
+
+--- a/drivers/net/wwan/t7xx/t7xx_hif_dpmaif_tx.c
++++ b/drivers/net/wwan/t7xx/t7xx_hif_dpmaif_tx.c
+@@ -96,31 +96,39 @@ static unsigned int t7xx_dpmaif_release_tx_buffer(struct dpmaif_ctrl *dpmaif_ctr
+ 	spin_unlock_irqrestore(&txq->tx_lock, flags);
+ 
+ 	for (i = 0; i < release_cnt; i++) {
++		bool invalid_skb = false;
++
+ 		cur_drb = drb_base + cur_idx;
+ 		if (FIELD_GET(DRB_HDR_DTYP, le32_to_cpu(cur_drb->header)) == DES_DTYP_PD) {
+ 			cur_drb_skb = drb_skb_base + cur_idx;
++			if (unlikely(!cur_drb_skb->skb)) {
++				dev_err_ratelimited(dpmaif_ctrl->dev,
++						    "txq%u: invalid skb at DRB %u\n",
++						    q_num, cur_idx);
++				invalid_skb = true;
++				goto next_drb;
++			}
++
+ 			if (!cur_drb_skb->is_msg)
+ 				dma_unmap_single(dpmaif_ctrl->dev, cur_drb_skb->bus_addr,
+ 						 cur_drb_skb->data_len, DMA_TO_DEVICE);
+ 
+-			if (!FIELD_GET(DRB_HDR_CONT, le32_to_cpu(cur_drb->header))) {
+-				if (!cur_drb_skb->skb) {
+-					dev_err(dpmaif_ctrl->dev,
+-						"txq%u: DRB check fail, invalid skb\n", q_num);
+-					continue;
+-				}
+-
++			if (!FIELD_GET(DRB_HDR_CONT, le32_to_cpu(cur_drb->header)))
+ 				dev_kfree_skb_any(cur_drb_skb->skb);
+-			}
+ 
+ 			cur_drb_skb->skb = NULL;
+ 		}
+ 
++	next_drb:
++
+ 		spin_lock_irqsave(&txq->tx_lock, flags);
+ 		cur_idx = t7xx_ring_buf_get_next_wr_idx(drb_cnt, cur_idx);
+ 		txq->drb_release_rd_idx = cur_idx;
+ 		spin_unlock_irqrestore(&txq->tx_lock, flags);
+ 
++		if (invalid_skb)
++			continue;
++
+ 		if (atomic_inc_return(&txq->tx_budget) > txq->drb_size_cnt / 8)
+ 			cb->state_notify(dpmaif_ctrl->t7xx_dev, DMPAIF_TXQ_STATE_IRQ, txq->index);
+ 	}

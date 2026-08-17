@@ -224,6 +224,11 @@ jobs:
 
             GENERIC_PENDING_DIR="target/linux/generic/pending-6.6"
             GRO_BACKPORT="$GITHUB_WORKSPACE/patches/linux-6.6/681-net-gro-fix-double-aggregation-flush-marked-skbs.patch"
+            T7XX_TX_BACKPORT="$GITHUB_WORKSPACE/patches/linux-6.6/682-net-wwan-t7xx-keep-tx-ring-moving-on-invalid-skb.patch"
+            if [ ! -f "$GRO_BACKPORT" ] || [ ! -f "$T7XX_TX_BACKPORT" ]; then
+              echo "❌ 未找到 FM350-GL 内核 backport 补丁"
+              exit 1
+            fi
             if [ ! -f "$GENERIC_PENDING_DIR/680-net-add-TCP-fraglist-GRO-support.patch" ]; then
               echo "❌ 未找到 680 GRO fraglist 补丁，拒绝在未知补丁栈上应用 681 backport"
               exit 1
@@ -233,7 +238,8 @@ jobs:
               exit 1
             fi
             install -m 0644 "$GRO_BACKPORT" "$GENERIC_PENDING_DIR/"
-            echo "✅ 已加入 FM350-GL 专用 6.6 UDP GRO flush backport（位于 680 之后）"
+            install -m 0644 "$T7XX_TX_BACKPORT" "$GENERIC_PENDING_DIR/"
+            echo "✅ 已加入 FM350-GL 专用 6.6 GRO 与 T7xx TX ring 修复（位于 680 之后）"
           fi
 
           cat > feeds.conf.default << EOF
@@ -633,6 +639,11 @@ jobs:
 
             if [ -z "$KERNEL_T7XX_DIR" ]; then
               echo "❌ 已启用 FM350-GL，但准备后的内核树没有 drivers/net/wwan/t7xx"
+              exit 1
+            fi
+            KERNEL_T7XX_TX_FILE="$KERNEL_T7XX_DIR/t7xx_hif_dpmaif_tx.c"
+            if ! grep -q 'invalid skb at DRB' "$KERNEL_T7XX_TX_FILE"; then
+              echo "❌ 682 T7xx TX ring 修复未进入实际内核源码"
               exit 1
             fi
             echo "🔎 校验官方 T7xx NAPI/RX 修复..."
